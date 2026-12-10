@@ -11,10 +11,12 @@
   <a href="https://github.com/Zhikang-Shi/Mem-X"><img alt="Code" src="https://img.shields.io/badge/Code-GitHub-181717?logo=github"></a>
   <a href="https://huggingface.co/datasets/KangThomas/Mem-X/tree/main"><img alt="Dataset" src="https://img.shields.io/badge/Dataset-Hugging%20Face-FFD21E"></a>
   <a href="assets/Mem-X_teaser.pdf"><img alt="Teaser" src="https://img.shields.io/badge/Teaser-PDF-red"></a>
+  <a href="https://zhikang-shi.github.io/#video=shi2026memx"><img alt="Demo Video" src="https://img.shields.io/badge/Demo-Video-FF0000?logo=youtube"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache%202.0-blue"></a>
 </p>
 
 <img src="assets/teaser.png" alt="Overview of the Mem-X benchmark" width="100%">
+<p align="center"><a href="https://zhikang-shi.github.io/#video=shi2026memx">▶ Watch Demo Video Online</a> · <a href="assets/demo.mp4">Download / View Video in Repo (MP4)</a></p>
 
 </div>
 
