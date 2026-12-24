@@ -22,10 +22,8 @@ candidate (second ≥ 20 must lose by 1.5×). Then occupancy CSM refines T in
 ## Run
 
 ```bash
-/home/shizk/miniconda3/bin/python /home/shizk/LifeLongHomeNav/location/tests/test_geometry.py
-/home/shizk/miniconda3/bin/python /home/shizk/LifeLongHomeNav/location/run_level2.py \
-  --session-id level2_00824_003
-/home/shizk/miniconda3/bin/python /home/shizk/LifeLongHomeNav/location/run_level2.py
+python -m unittest tests/test_localization_geometry.py -v
+PIPELINE=membridge MODEL=etpnav SESSION_ID=level2_00824_003 bash scripts/level2/level2.sh
 ```
 
 Success bins: 0.10 m / 5°, 0.25 m / 10°, 0.50 m / 15°.

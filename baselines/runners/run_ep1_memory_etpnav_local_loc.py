@@ -128,14 +128,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cma-root",
         type=Path,
-        default=Path("/home/shizk/LifeLongHomeNav/baseline_experiment/CMA"),
+        default=HERE / "models/CMA",
     )
     parser.add_argument(
         "--r2r-train",
         type=Path,
-        default=Path(
-            "/home/shizk/LifeLongHomeNav/baseline_experiment/CMA/data/datasets/"
-            "R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
+        default=(
+            HERE
+            / "models/CMA/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
         ),
     )
     parser.add_argument("--janus-root", type=Path, default=Path("/janus/src/JanusVLN"))
