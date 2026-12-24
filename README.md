@@ -252,6 +252,27 @@ DRY_RUN=1 PIPELINE=membridge MODEL=etpnav bash scripts/level1/level1.sh
 
 Results are written under `experiments_results/<policy>/levelN/` by default. The launchers print the run directory at startup; set `RUN_ROOT` to override it.
 
+### 📊 Evaluating metrics and ablations
+
+Compute protocol metrics (`SR`, `SPL`, `MRR`, `Loc-SR`, `E_trans`, `E_rot`, `C-SR`, `C-SPL`, `ST-nDTW`) from completed `rollout.json` files on the recomputed Habitat `v0.1.7` NavMesh:
+
+```bash
+python scripts/evaluate_metrics.py \
+  --level 2 \
+  --run-root experiments_results/ETPNav/level2/runs/<RUN_TAG> \
+  --scenes-dir "$SCENES_DIR" \
+  --output metrics_level2.json
+```
+
+Component ablations on `+MemBridge` can be enabled via environment variables on `scripts/level{1,2,3}/level{1,2,3}.sh`:
+
+| Variable | Effect |
+| --- | --- |
+| `DISABLE_VLM_TOPK=1` | Bypass VLM Top-3 visual reranking and use top-1 scene-graph retrieval (`w/o VLM Top-k`) |
+| `DISABLE_LOCALIZATION=1` | Disable cross-episode geometric localization on Levels 2 and 3 (`w/o cross-episode localization`) |
+| `DISABLE_FRONTIER_EXPLORATION=1` | Disable frontier exploration during SG recovery and Level 3 pre-exploration (`w/o frontier exploration`) |
+| `DISABLE_CROSS_EPISODE_MEMORY=1` | Disable reading `M0` cross-episode recall on Level 1 |
+
 ## <a id="repository-layout"></a>📁 Repository layout
 
 ```text

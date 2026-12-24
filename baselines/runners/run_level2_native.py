@@ -116,8 +116,12 @@ def run_episode(
     env.reset()
     instruction = instruction_of(episode)
     pose = pose_from_env(env, 0, 0)
+    start_xyz = pose["position"]
+    start_yaw = yaw_from_xyzw(pose["rotation_xyzw"])
+    init_pos = start_xyz if world_poses else [0.0, float(start_xyz[1]), 0.0]
+    init_yaw = start_yaw if world_poses else 0.0
     if reset_memory:
-        policy.begin_episode(pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]))
+        policy.begin_episode(init_pos, init_yaw)
     else:
         policy.history = []
         policy._key = None
@@ -125,9 +129,16 @@ def run_episode(
     poses = [pose]
     actions: list[str] = []
     while len(actions) < max_steps and not env.episode_over:
+        cur_yaw = yaw_from_xyzw(pose["rotation_xyzw"])
+        if world_poses:
+            obs_pos, obs_yaw = pose["position"], cur_yaw
+        else:
+            lx, ly, lz, lyaw = world_agent_to_local(
+                pose["position"], cur_yaw, start_xyz, start_yaw
+            )
+            obs_pos, obs_yaw = [float(lx), float(ly), float(lz)], float(lyaw)
         action, _, _ = policy.observe_and_act(
-            env, instruction, pose["position"],
-            yaw_from_xyzw(pose["rotation_xyzw"]), act=True
+            env, instruction, obs_pos, obs_yaw, act=True
         )
         if int(action) == int(Actions.STOP):
             env.step(int(Actions.STOP))
@@ -241,7 +252,7 @@ def main() -> int:
     parser.add_argument(
         "--r2r-train",
         type=Path,
-        default=Path("/cma/data/datasets/HM3D_VLNCE_v5/level3/level3_ep2.json.gz"),
+        default=Path("/cma/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"),
     )
     parser.add_argument("--unilavira-root", type=Path, default=Path("/unilavira"))
     parser.add_argument("--janus-root", type=Path, default=Path("/janus/src/JanusVLN"))

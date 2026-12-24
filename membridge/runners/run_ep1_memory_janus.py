@@ -1828,7 +1828,12 @@ def install_full_exploration_overlay() -> None:
     install_goal_directed_exploration(MemoryNavigator, Actions, LOG)
 
 
-def prepare_recall_plan(adapter: Any, route: Mapping[str, Any]) -> dict[str, Any]:
+def prepare_recall_plan(
+    adapter: Any,
+    route: Mapping[str, Any],
+    *,
+    disable_vlm_topk: bool = False,
+) -> dict[str, Any]:
     from membridge.vlm_instruction_parser import InstructionSegment, resolve_recall_query
     from membridge.vlm_top3_selection import (
         CandidateImagePreparer,
@@ -1859,6 +1864,28 @@ def prepare_recall_plan(adapter: Any, route: Mapping[str, Any]) -> dict[str, Any
         target_object=resolved.label,
         top_k=3,
     )
+    if disable_vlm_topk:
+        if not top3:
+            return {
+                "status": "fallback",
+                "reason": "sg_retrieval_empty",
+                "retrieved_count": 0,
+                "raw_top3": [],
+            }
+        top1 = copy.deepcopy(top3[0])
+        uid = str(top1.get("uid") or top1.get("node_id") or "")
+        return {
+            "status": "ready",
+            "reason": "vlm_topk_disabled_top1",
+            "selection_source": "sg_raw_top1_ablation",
+            "task_text": segment.text,
+            "room_hint": resolved.room,
+            "target_object": resolved.label,
+            "raw_top3": top3,
+            "selected_candidate": top1,
+            "selected_uid": uid,
+            "rerank": {"ablation": "disable_vlm_topk", "selected_index": 1, "selected_uid": uid},
+        }
     if len(top3) != 3:
         return {
             "status": "fallback",

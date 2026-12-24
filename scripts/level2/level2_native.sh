@@ -62,6 +62,8 @@ log "model=${MODEL_LABEL} run_root=${RUN_ROOT}"
   || die "STAGE must be all, ep0, ep1, or ep2"
 [[ -f "${MEMX}/baselines/run.py" ]] || die "missing baselines/run.py"
 [[ -f "${L2_HABITAT}/level2_ep0.json.gz" ]] || die "missing Level 2 habitat split"
+[[ "${MODEL_KEY}" != "unilavira" || -f "${VLM_ENV_FILE}" ]] \
+  || die "missing VLM env ${VLM_ENV_FILE}"
 
 if [[ "${MODEL_KEY}" == "janus" ]]; then
   read -r -a WORKERS <<< "${GPU_PAIRS}"
@@ -132,21 +134,25 @@ run_other_role() {
           ${flags}
     elif [[ "${MODEL_KEY}" == "cma" ]]; then
       flags+=" --cma-root ${CMA_ROOT} --ckpt ${CMA_ROOT}/data/checkpoints/CMA_PM_DA_Aug.pth"
-      flags+=" --r2r-train ${CMA_ROOT}/data/datasets/HM3D_VLNCE_v5/level3/level3_ep2.json.gz"
-      flags+=" --exp-config ${CMA_ROOT}/experiment_level3/cma_level3.yaml"
-      MEMX_ENV_FILE="${VLM_ENV_FILE}" \
-      PYTHONPATH="${ETP_ROOT}/third_party/CLIP:${ETP_ROOT}:${CMA_ROOT}:${MEMX}/baselines/adapt:${MEMX}:${MEMX}/membridge/localization${PYTHONPATH:+:${PYTHONPATH}}" \
+      flags+=" --r2r-train ${CMA_ROOT}/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
+      flags+=" --exp-config ${CMA_ROOT}/vlnce_baselines/config/r2r_baselines/cma_pm_da_aug_tune.yaml"
+      local env_arg=""
+      [[ -f "${VLM_ENV_FILE}" ]] && env_arg="${VLM_ENV_FILE}"
+      MEMX_ENV_FILE="${env_arg}" \
+      PYTHONPATH="${ETP_ROOT}/third_party/CLIP:${ETP_ROOT}:${CMA_ROOT}:${MEMX}/baselines/adapt:${MEMX}:${MEMX}/membridge/localization:${MEMX}/membridge/runners${PYTHONPATH:+:${PYTHONPATH}}" \
       memx_run "${worker}" "${LLHN}" \
         python ${RUNNER} \
+          --etpnav-root "${ETP_ROOT}" \
           --task-config "${ETP_ROOT}/run_r2r/hm3d_level3.yaml" \
           --scenes-dir "${SCENES_DIR:?Set SCENES_DIR}" --sim-gpu-id 0 \
           ${flags}
     else
       flags+=" --unilavira-root ${UNI_ROOT}"
       MEMX_ENV_FILE="${VLM_ENV_FILE}" \
-      PYTHONPATH="${ETP_ROOT}/third_party/CLIP:${ETP_ROOT}:${UNI_ROOT}:${MEMX}/baselines/adapt:${MEMX}:${MEMX}/membridge/localization${PYTHONPATH:+:${PYTHONPATH}}" \
+      PYTHONPATH="${ETP_ROOT}/third_party/CLIP:${ETP_ROOT}:${UNI_ROOT}:${MEMX}/baselines/adapt:${MEMX}:${MEMX}/membridge/localization:${MEMX}/membridge/runners${PYTHONPATH:+:${PYTHONPATH}}" \
       memx_run "${worker}" "${LLHN}" \
         python ${RUNNER} \
+          --etpnav-root "${ETP_ROOT}" \
           --exp-config "${ETP_ROOT}/run_r2r/iter_level2.yaml" \
           --task-config "${ETP_ROOT}/run_r2r/hm3d_level3.yaml" \
           --scenes-dir "${SCENES_DIR:?Set SCENES_DIR}" --sim-gpu-id 0 \

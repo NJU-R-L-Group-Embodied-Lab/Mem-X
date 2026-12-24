@@ -252,6 +252,7 @@ class DualAnchorRecallPlanner:
         room_aliases: Mapping[str, str] | None = None,
         canonical_labels: Sequence[str] | None = None,
         recall_policy: str = RECALL_POLICY_BOTH_PRIOR,
+        require_exact_top3: bool = True,
     ) -> None:
         if getattr(reranker, "selection_mode", None) != "force_single":
             raise ValueError("Level-3 reranker must use force_single")
@@ -261,6 +262,7 @@ class DualAnchorRecallPlanner:
         self.room_aliases = dict(room_aliases or {})
         self.canonical_labels = tuple(canonical_labels or ())
         self.recall_policy = validate_recall_policy(recall_policy)
+        self.require_exact_top3 = bool(require_exact_top3)
 
     def plan(self, parsed: InstructionParseResult) -> DualAnchorRecallPlan:
         validate_level3_parse(parsed)
@@ -288,7 +290,7 @@ class DualAnchorRecallPlanner:
             # The language's both-prior recall_scope describes the referent;
             # missing SG observations are not evidence the object is absent.
             candidates = self.adapter.query_two_stage(**query_args)
-            if len(candidates) != 3:
+            if (self.require_exact_top3 and len(candidates) != 3) or not candidates:
                 raise InsufficientProvenanceTop3(
                     anchor_index, candidates, self.recall_policy
                 )

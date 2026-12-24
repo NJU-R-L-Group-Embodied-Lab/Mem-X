@@ -222,6 +222,10 @@ run_query_role() {
     flags+=" --route-source ${ROUTE_SOURCE}"
     flags+=" --output-root ${output} --max-steps ${MAX_STEPS} --num-shards ${#WORKERS[@]} --shard-index ${shard}"
     [[ -n "${SESSION_ID:-}" ]] && flags+=" --session-id ${SESSION_ID}"
+    [[ "${DISABLE_VLM_TOPK:-0}" == 1 ]] && flags+=" --disable-vlm-topk"
+    [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]] && flags+=" --disable-localization"
+    [[ "${DISABLE_FRONTIER_EXPLORATION:-0}" == 1 ]] && flags+=" --disable-frontier-exploration"
+    [[ "${DISABLE_CROSS_EPISODE_MEMORY:-0}" == 1 ]] && flags+=" --disable-cross-episode-memory"
     local logf="${output}/logs/shard$(printf '%02d' "${shard}").log"
     if [[ "${MODEL_KEY}" == "janus" ]]; then
       MEMX_ENV_FILE="${VLM_ENV_FILE}" \

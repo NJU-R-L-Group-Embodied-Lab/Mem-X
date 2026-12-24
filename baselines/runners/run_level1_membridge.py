@@ -240,11 +240,20 @@ def _target_info_from_approach(
     return target
 
 
-def open_object_or_explore(navigator: Any, candidate: Mapping[str, Any], task_text: str, step: int = 0):
+def open_object_or_explore(
+    navigator: Any,
+    candidate: Mapping[str, Any],
+    task_text: str,
+    step: int = 0,
+    *,
+    disable_frontier_exploration: bool = False,
+):
     """Use a theta path when one exists, otherwise scan and then explore."""
     target = make_target_info(navigator, candidate, task_text)
     if target is not None:
         return target, "theta_approach"
+    if disable_frontier_exploration:
+        return None, "exploration_disabled"
     recover = getattr(navigator, "_sg_recover_no_traversable_topk", None)
     packed = recover(
         candidates=[copy.deepcopy(dict(candidate))],
@@ -371,6 +380,8 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     work.mkdir(parents=True)
     install_memory_environment(args, work, memory)
     enable_live_semantic_update(args.nav_model)
+    if getattr(args, "disable_frontier_exploration", False):
+        os.environ["LIFELONG_SG_EXPLORATION_ENABLE"] = "0"
     from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
 
     class _Repeat:
@@ -409,16 +420,24 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     navigator.current_episode_id = str(episode.episode_id)
     navigator.update_pose(pose["position"], heading, 0)
     instruction = instruction_of(episode)
-    if args.route_source == "saved":
-        route = load_saved_route(session_id, role, str(episode.episode_id), instruction, args)
+    if getattr(args, "disable_cross_episode_memory", False):
+        route = {"status": "fallback", "reason": "cross_episode_memory_disabled"}
+        recall = {"status": "fallback", "reason": "cross_episode_memory_disabled"}
     else:
-        route = parse_level1_instruction(instruction)
-    recall = {"status": "fallback", "reason": route.get("reason", "parse_failed")}
-    if route.get("status") == "ready":
-        try:
-            recall = prepare_recall_plan(adapter, route)
-        except Exception as exc:
-            recall = {"status": "fallback", "reason": f"recall_failed:{type(exc).__name__}: {exc}"}
+        if args.route_source == "saved":
+            route = load_saved_route(session_id, role, str(episode.episode_id), instruction, args)
+        else:
+            route = parse_level1_instruction(instruction)
+        recall = {"status": "fallback", "reason": route.get("reason", "parse_failed")}
+        if route.get("status") == "ready":
+            try:
+                recall = prepare_recall_plan(
+                    adapter,
+                    route,
+                    disable_vlm_topk=bool(getattr(args, "disable_vlm_topk", False)),
+                )
+            except Exception as exc:
+                recall = {"status": "fallback", "reason": f"recall_failed:{type(exc).__name__}: {exc}"}
     target_info = None
     phase = f"{args.nav_model}_fallback"
     if recall.get("status") == "ready" and recall.get("selected_candidate"):
@@ -427,6 +446,7 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
             recall["selected_candidate"],
             recall.get("task_text") or instruction,
             step=0,
+            disable_frontier_exploration=bool(getattr(args, "disable_frontier_exploration", False)),
         )
         if target_info is not None:
             phase = "sg_navigation"
@@ -475,7 +495,7 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
                     reason = target_info.pop(
                         "_sg_pending_abort_reason", "sg_controller_no_action"
                     )
-                    if navigator._on_sg_nav_aborted(
+                    if not getattr(args, "disable_frontier_exploration", False) and navigator._on_sg_nav_aborted(
                         step=len(actions),
                         reason=reason,
                         current_world_position=pose["position"],
@@ -584,7 +604,7 @@ def main() -> int:
     parser.add_argument(
         "--r2r-train",
         type=Path,
-        default=Path("/cma/data/datasets/HM3D_VLNCE_v5/level3/level3_ep2.json.gz"),
+        default=Path("/cma/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"),
     )
     parser.add_argument("--unilavira-root", type=Path, default=Path("/unilavira"))
     parser.add_argument("--janus-root", type=Path, default=Path("/janus/src/JanusVLN"))
@@ -601,7 +621,18 @@ def main() -> int:
     parser.add_argument("--route-recovery", type=Path, default=DEFAULT_ROUTE_RECOVERY)
     parser.add_argument("--session-id")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--disable-vlm-topk", action="store_true")
+    parser.add_argument("--disable-localization", action="store_true")
+    parser.add_argument("--disable-frontier-exploration", action="store_true")
+    parser.add_argument("--disable-cross-episode-memory", action="store_true")
     args = parser.parse_args()
+    if args.disable_localization and not args.disable_cross_episode_memory:
+        print(
+            "[l1-mb] NOTE: Level 1 uses a shared global frame without a cross-episode "
+            "localization module; --disable-localization is a no-op on Level 1 "
+            "(pass --disable-cross-episode-memory to disable M0 recall).",
+            flush=True,
+        )
     env, habitat_config, policy = make_runtime(args)
     episodes = [
         episode

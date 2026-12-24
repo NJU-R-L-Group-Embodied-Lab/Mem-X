@@ -206,6 +206,11 @@ run_role() {
     if [[ "${role}" == "ep2" ]]; then
       extra+=(--update-memory "${EP2_UPDATE_MEMORY}")
     fi
+    if [[ "${role}" != "ep0" ]]; then
+      [[ "${DISABLE_VLM_TOPK:-0}" == 1 ]] && extra+=(--disable-vlm-topk)
+      [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]] && extra+=(--disable-localization)
+      [[ "${DISABLE_FRONTIER_EXPLORATION:-0}" == 1 ]] && extra+=(--disable-frontier-exploration)
+    fi
     MEMX_ENV_FILE="${VLM_ENV_FILE:-}" \
     INHERIT_SG_SAM3_CKPT="${MODELS_DIR:-}/facebook/sam3/sam3.pt" \
     INHERIT_SG_SAM3_SOURCE_ROOT="${MODELS_DIR:-}/source/sam3" \

@@ -271,6 +271,9 @@ run_membridge_role() {
     flags+=" --m0-root ${m0} --m1-root ${m1} --ep0-rollout-root ${ep0_rollout}"
     [[ "${dry}" == 1 ]] && flags+=" --dry-run"
     [[ -n "${SESSION_ID:-}" ]] && flags+=" --session-id ${SESSION_ID}"
+    [[ "${DISABLE_VLM_TOPK:-0}" == 1 ]] && flags+=" --disable-vlm-topk"
+    [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]] && flags+=" --disable-localization"
+    [[ "${DISABLE_FRONTIER_EXPLORATION:-0}" == 1 ]] && flags+=" --disable-frontier-exploration"
     if [[ "${MODEL_KEY}" == "cma" ]]; then
       flags+=" --cma-root ${CMA_ROOT} --r2r-train ${CMA_ROOT}/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
     elif [[ "${MODEL_KEY}" == "unilavira" ]]; then

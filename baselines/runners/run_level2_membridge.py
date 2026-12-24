@@ -6,7 +6,7 @@ with a 12x30 degree start spin. Loc-SR uses all 238 episodes as the
 denominator. The SE(2) takes the current episode's local frame into the EP0
 local frame.
 
-EP1 reads frozen M0. EP2 reads frozen M1. A retrieval hit plus a useful lock
+EP1 reads frozen M0. EP2 reads frozen M1. A retrieval hit plus a geometric lock
 walks the scene graph with the aligned pose, then the type-2 suffix goes to
 ETPNav. ETPNav's graph stays in the current episode's local frame, and the
 waypoint is computed from that same local position. No hit or a failed lock
@@ -63,7 +63,12 @@ from run_ep1_memory_janus import (  # noqa: E402
     prepare_recall_plan,
     sensor_memory_config,
 )
-from run_ep2_explore_loc_sg import make_env, make_janus_env  # noqa: E402
+from run_ep2_explore_loc_sg import (  # noqa: E402
+    begin_metric_sg_anchor,
+    disable_navmesh_for_ep0_local,
+    make_env,
+    make_janus_env,
+)
 from se2 import gt_ep1_to_ep0, se2_error, world_agent_to_local, yaw_from_xyzw  # noqa: E402
 from collections import deque
 
@@ -252,6 +257,83 @@ def step_action(env, adapter, observations, action: int):
     return observations, pose
 
 
+def episode_local_pose(pose, start: EpisodeStart) -> tuple[list[float], float]:
+    yaw = float(yaw_from_xyzw(pose["rotation_xyzw"]))
+    x, y, z, local_yaw = world_agent_to_local(
+        pose["position"], yaw, start.xyz, start.yaw
+    )
+    return [float(x), float(y), float(z)], float(local_yaw)
+
+
+def compute_planner_pose(
+    pose,
+    *,
+    locked: bool,
+    transform,
+    local_memory: bool,
+    ep1_start: EpisodeStart,
+    ep0_start: EpisodeStart,
+) -> tuple[list[float], float]:
+    """Return aligned memory-frame pose after geometric lock, else episode-local pose.
+
+    Ground-truth pose error (`ok_useful`) is diagnostic-only and never read here.
+    """
+    if not locked or transform is None:
+        return episode_local_pose(pose, ep1_start)
+    yaw = float(yaw_from_xyzw(pose["rotation_xyzw"]))
+    if local_memory:
+        return ep0_local_pose(transform, pose["position"], yaw, ep1_start)
+    return estimated_world_pose(transform, pose["position"], yaw, ep1_start, ep0_start)
+
+
+def select_initial_navigation_phase(
+    *,
+    sg_hit: bool,
+    locked: bool,
+    transform,
+    local_memory: bool,
+    navigator,
+    recall: dict,
+    route: dict,
+    instruction: str,
+    nav: str,
+    lock_reason: str | None,
+    plan_pos: list[float],
+    plan_yaw: float,
+    step: int,
+) -> tuple[str, str, object, str | None]:
+    """Gate SG navigation strictly on geometric `locked` (never GT `ok_useful`)."""
+    if local_memory:
+        disable_navmesh_for_ep0_local(navigator)
+    target_info = None
+    if sg_hit and locked and transform is not None:
+        navigator.update_pose(plan_pos, plan_yaw, step)
+        if local_memory:
+            target_info = begin_metric_sg_anchor(
+                navigator, recall["selected_candidate"], recall["task_text"]
+            )
+        else:
+            target_info = make_target_info(
+                navigator, recall["selected_candidate"], recall["task_text"]
+            )
+        if target_info is not None:
+            return (
+                "sg_navigation",
+                route.get("merged_suffix") or instruction,
+                target_info,
+                lock_reason,
+            )
+        return (
+            f"{nav}_fallback",
+            instruction,
+            None,
+            (lock_reason or "") + "|sg_plan_failed",
+        )
+    if sg_hit:
+        return f"{nav}_fallback", instruction, None, lock_reason
+    return f"{nav}_native", instruction, None, lock_reason
+
+
 def run_one(env, habitat_config, policy, episode, args) -> None:
     session_id = task_id_of(episode)
     stage = STAGE_DIR[args.role]
@@ -277,6 +359,8 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     local_memory = memory_is_local(memory)
     install_memory_environment(args, work, memory)
     enable_live_semantic_update()
+    if getattr(args, "disable_frontier_exploration", False):
+        os.environ["LIFELONG_SG_EXPLORATION_ENABLE"] = "0"
     from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
 
     adapter = OnlineINHeritSGBuilder(
@@ -298,7 +382,11 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     recall = {"status": "fallback", "reason": route.get("reason", "parse_failed")}
     if route.get("status") == "ready":
         try:
-            recall = prepare_recall_plan(adapter, route)
+            recall = prepare_recall_plan(
+                adapter,
+                route,
+                disable_vlm_topk=bool(getattr(args, "disable_vlm_topk", False)),
+            )
         except Exception as exc:
             recall = {"status": "fallback", "reason": f"recall_failed:{type(exc).__name__}", "error": str(exc)}
     sg_hit = recall.get("status") == "ready" and recall.get("selected_candidate")
@@ -389,37 +477,16 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
 
     frame = live_frame(observations, pose, ep1_start, 0)
     window.append(frame)
-    mode = "start-spin"
-    if try_lock(frame):
-        mode = "start-spin+geom"
+    if getattr(args, "disable_localization", False):
+        mode = "disabled"
+        lock_reason = "localization_disabled"
     else:
-        for _ in range(SPIN_STEPS):
-            if len(actions) >= args.max_steps:
-                break
-            observations, pose = step_action(env, adapter, observations, int(Actions.TURN_LEFT))
-            actions.append("SPIN:TURN_LEFT")
-            poses.append(pose)
-            frame = live_frame(observations, pose, ep1_start, len(actions))
-            window.append(frame)
-            if try_lock(frame):
-                mode = "start-spin+geom"
-                break
-    last_try = (frame.x, frame.z)
-    while (not locked) and (not env.episode_over) and len(actions) < args.max_steps:
-        frame = live_frame(observations, pose, ep1_start, len(actions))
-        window.append(frame)
-        moved = math.hypot(frame.x - last_try[0], frame.z - last_try[1]) >= LOCK_EVERY_M
-        if moved and try_lock(frame):
-            mode = "walk+geom"
-            break
-        if (
-            moved
-            and last_best is not None
-            and int(getattr(last_best, "n_inlier", 0) or 0) >= MIN_INLIERS
-            and "not unique" in (lock_reason or "")
-        ):
+        mode = "start-spin"
+        if try_lock(frame):
+            mode = "start-spin+geom"
+        else:
             for _ in range(SPIN_STEPS):
-                if locked or env.episode_over or len(actions) >= args.max_steps:
+                if len(actions) >= args.max_steps:
                     break
                 observations, pose = step_action(env, adapter, observations, int(Actions.TURN_LEFT))
                 actions.append("SPIN:TURN_LEFT")
@@ -427,24 +494,59 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
                 frame = live_frame(observations, pose, ep1_start, len(actions))
                 window.append(frame)
                 if try_lock(frame):
-                    mode = "walk+spin+geom"
+                    mode = "start-spin+geom"
                     break
-            if locked:
+        last_try = (frame.x, frame.z)
+        while (not locked) and (not env.episode_over) and len(actions) < args.max_steps:
+            frame = live_frame(observations, pose, ep1_start, len(actions))
+            window.append(frame)
+            moved = math.hypot(frame.x - last_try[0], frame.z - last_try[1]) >= LOCK_EVERY_M
+            if moved and try_lock(frame):
+                mode = "walk+geom"
                 break
-            # A failed ambiguity spin already tested this position. Wait for
-            # another meter of motion before attempting another full spin.
-            last_try = (frame.x, frame.z)
-            continue
-        if moved:
-            last_try = (frame.x, frame.z)
-        observations, pose = step_action(env, adapter, observations, int(Actions.MOVE_FORWARD))
-        actions.append("LOC:MOVE_FORWARD")
-        poses.append(pose)
+            if (
+                moved
+                and last_best is not None
+                and int(getattr(last_best, "n_inlier", 0) or 0) >= MIN_INLIERS
+                and "not unique" in (lock_reason or "")
+            ):
+                for _ in range(SPIN_STEPS):
+                    if locked or env.episode_over or len(actions) >= args.max_steps:
+                        break
+                    observations, pose = step_action(env, adapter, observations, int(Actions.TURN_LEFT))
+                    actions.append("SPIN:TURN_LEFT")
+                    poses.append(pose)
+                    frame = live_frame(observations, pose, ep1_start, len(actions))
+                    window.append(frame)
+                    if try_lock(frame):
+                        mode = "walk+spin+geom"
+                        break
+                if locked:
+                    break
+                # A failed ambiguity spin already tested this position. Wait for
+                # another meter of motion before attempting another full spin.
+                last_try = (frame.x, frame.z)
+                continue
+            if moved:
+                last_try = (frame.x, frame.z)
+            observations, pose = step_action(env, adapter, observations, int(Actions.MOVE_FORWARD))
+            actions.append("LOC:MOVE_FORWARD")
+            poses.append(pose)
     if locked and transform is not None:
         gt = gt_ep1_to_ep0(ep0_start.xyz, ep0_start.yaw, ep1_start.xyz, ep1_start.yaw)
         err_t, err_yaw = se2_error(transform, gt)
         err_y = math.degrees(err_yaw)
         ok_useful = bool(err_t <= 0.25 and abs(err_y) <= 10.0)
+
+    def planner_pose():
+        return compute_planner_pose(
+            pose,
+            locked=locked,
+            transform=transform,
+            local_memory=local_memory,
+            ep1_start=ep1_start,
+            ep0_start=ep0_start,
+        )
 
     navigator = MemoryNavigator(
         adapter=adapter,
@@ -453,35 +555,27 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
         decision_log=work / "sg_navigation_decisions.jsonl",
     )
     navigator.current_episode_id = str(episode.episode_id)
-    target_info = None
-    if sg_hit and ok_useful and transform is not None:
-        est_pos, est_yaw = estimated_world_pose(
-            transform, pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]), ep1_start, ep0_start
-        )
-        navigator.update_pose(est_pos, est_yaw, len(actions))
-        target_info = make_target_info(navigator, recall["selected_candidate"], recall["task_text"])
-        if target_info is not None:
-            phase = "sg_navigation"
-            active = route.get("merged_suffix") or instruction
-        else:
-            phase = f"{nav}_fallback"
-            lock_reason = (lock_reason or "") + "|sg_plan_failed"
-    elif sg_hit:
-        phase = f"{nav}_fallback"
-    else:
-        phase = f"{nav}_native"
-
-    def planner_pose():
-        if transform is None or not ok_useful:
-            return list(pose["position"]), float(yaw_from_xyzw(pose["rotation_xyzw"]))
-        yaw = yaw_from_xyzw(pose["rotation_xyzw"])
-        if local_memory:
-            return ep0_local_pose(transform, pose["position"], yaw, ep1_start)
-        return estimated_world_pose(transform, pose["position"], yaw, ep1_start, ep0_start)
+    init_plan_pos, init_plan_yaw = planner_pose()
+    phase, active, target_info, lock_reason = select_initial_navigation_phase(
+        sg_hit=bool(sg_hit),
+        locked=locked,
+        transform=transform,
+        local_memory=local_memory,
+        navigator=navigator,
+        recall=recall,
+        route=route,
+        instruction=instruction,
+        nav=nav,
+        lock_reason=lock_reason,
+        plan_pos=init_plan_pos,
+        plan_yaw=init_plan_yaw,
+        step=len(actions),
+    )
 
     anchor_reached = False
     while (not env.episode_over) and len(actions) < args.max_steps:
         plan_pos, plan_yaw = planner_pose()
+        local_pos, local_yaw = episode_local_pose(pose, ep1_start)
         navigator.update_pose(plan_pos, plan_yaw, len(actions))
         if phase == "sg_navigation":
             reached = navigator._sg_nav_reached_reason(
@@ -507,16 +601,25 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
                 target_info=target_info,
             )
             if action is None:
+                reason = target_info.pop("_sg_pending_abort_reason", "sg_controller_no_action")
+                if not getattr(args, "disable_frontier_exploration", False) and navigator._on_sg_nav_aborted(
+                    step=len(actions),
+                    reason=reason,
+                    current_world_position=plan_pos,
+                    current_world_heading=plan_yaw,
+                    target_info=target_info,
+                ):
+                    continue
                 phase = f"{nav}_fallback"
                 active = instruction
                 continue
-            policy.observe_and_act(env, active, pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]), act=False)
+            policy.observe_and_act(env, active, local_pos, local_yaw, act=False)
             observations, pose = step_action(env, adapter, observations, int(action))
             actions.append("SG:" + ["STOP", "MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT"][int(action)])
             poses.append(pose)
             continue
         decision = policy.observe_and_act(
-            env, active, pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]), act=True
+            env, active, local_pos, local_yaw, act=True
         )
         action, angle, distance = decision
         if getattr(policy, "discrete_actions", False):
@@ -615,9 +718,12 @@ def main() -> int:
     parser.add_argument(
         "--r2r-train",
         type=Path,
-        default=Path("/cma/data/datasets/HM3D_VLNCE_v5/level3/level3_ep2.json.gz"),
+        default=Path("/cma/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"),
     )
     parser.add_argument("--unilavira-root", type=Path, default=Path("/unilavira"))
+    parser.add_argument("--disable-vlm-topk", action="store_true")
+    parser.add_argument("--disable-localization", action="store_true")
+    parser.add_argument("--disable-frontier-exploration", action="store_true")
     args = parser.parse_args()
     args.update_memory = "full"
     args.turn_angle = 30.0

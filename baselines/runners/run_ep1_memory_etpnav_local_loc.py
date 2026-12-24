@@ -135,13 +135,16 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path(
             "/home/shizk/LifeLongHomeNav/baseline_experiment/CMA/data/datasets/"
-            "HM3D_VLNCE_v5/level3/level3_ep2.json.gz"
+            "R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
         ),
     )
     parser.add_argument("--janus-root", type=Path, default=Path("/janus/src/JanusVLN"))
     parser.add_argument("--janus-model", type=Path, default=Path("/janus/models/JanusVLN_Extra"))
     parser.add_argument("--num-history", type=int, default=8)
     parser.add_argument("--unilavira-root", type=Path, default=HERE / "models/Uni-LaViRA")
+    parser.add_argument("--disable-localization", action="store_true")
+    parser.add_argument("--disable-vlm-topk", action="store_true")
+    parser.add_argument("--disable-frontier-exploration", action="store_true")
     args = parser.parse_args()
     args.split = "ep1"
     if args.num_shards < 1 or not 0 <= args.shard_index < args.num_shards:
@@ -405,7 +408,9 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
         episode_id=str(episode_id),
         role="ep1",
     )
-    gridmm.begin_episode(initial_pose["position"], heading)
+    if hasattr(gridmm, "set_local_origin"):
+        gridmm.set_local_origin(ep1_live.xyz, ep1_live.yaw)
+    gridmm.begin_episode([0.0, float(initial_pose["position"][1]), 0.0], 0.0)
 
     poses = [initial_pose]
     requested_actions: list[str] = []
@@ -502,7 +507,11 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
                 ingest_aligned(rgb, depth, pose, len(executed_actions))
 
     def try_lock_here(mode: str) -> bool:
-        nonlocal lock_mode
+        nonlocal lock_mode, lock_reason
+        if getattr(args, "disable_localization", False):
+            lock_mode = "disabled"
+            lock_reason = "localization_disabled"
+            return False
         frame = live_frame(obs_holder["obs"], poses[-1], ep1_live, len(executed_actions))
         query_win.append(frame)
         if maybe_lock(frame):
@@ -516,7 +525,7 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
         if prev_xz is not None:
             traveled += math.hypot(frame.x - prev_xz[0], frame.z - prev_xz[1])
         prev_xz = (frame.x, frame.z)
-        if locked or spinning:
+        if locked or spinning or getattr(args, "disable_localization", False):
             return
         moved = last_xz is None or math.hypot(frame.x - last_xz[0], frame.z - last_xz[1]) >= LOCK_EVERY_M
         if not moved:
@@ -686,15 +695,19 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
         while len(executed_actions) < args.max_steps and not env.episode_over:
             current_pose = poses[-1]
             heading = yaw_from_xyzw(current_pose["rotation_xyzw"])
-            plan_pos, plan_yaw = current_pose["position"], heading
-            if transform is not None:
+            lx, ly, lz, lyaw = world_agent_to_local(
+                current_pose["position"], heading, ep1_live.xyz, ep1_live.yaw
+            )
+            local_pos, local_yaw = [float(lx), float(ly), float(lz)], float(lyaw)
+            plan_pos, plan_yaw = local_pos, local_yaw
+            if locked and transform is not None:
                 plan_pos, plan_yaw = ep1_to_ep0_local(
-                    transform, current_pose["position"], yaw_from_xyzw(current_pose["rotation_xyzw"]), ep1_live
+                    transform, current_pose["position"], heading, ep1_live
                 )
             navigator.update_pose(plan_pos, plan_yaw, len(executed_actions))
 
             action, angle, distance = gridmm.observe_and_act(
-                env, row["instruction"], current_pose["position"], heading, act=True
+                env, row["instruction"], local_pos, local_yaw, act=True
             )
             label = getattr(gridmm, "nav_name", "etpnav").upper()
             if getattr(gridmm, "discrete_actions", False):
@@ -840,8 +853,9 @@ def main() -> int:
     if str(adapt) not in sys.path:
         sys.path.insert(0, str(adapt))
     from janus_policy import build_policy
+    from level2_membridge_support import LocalETPNav
 
-    gridmm = build_policy(args, etp.ETPNavSuffixPolicy)
+    gridmm = build_policy(args, LocalETPNav)
     episodes_by_id = {str(ep.episode_id): ep for ep in env.episodes}
     failures: list[dict[str, Any]] = []
     try:

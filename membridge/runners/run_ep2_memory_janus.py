@@ -389,7 +389,40 @@ def parse_level3_instruction_live(instruction: str) -> dict[str, Any]:
     }
 
 
-def prepare_dual_anchor_plan(adapter: Any, route: Mapping[str, Any], recall_policy: str):
+class _Top1BypassRerankResult:
+    def __init__(self, candidate: Mapping[str, Any]) -> None:
+        self.selected_index = 1
+        self.selected_uid = str(candidate.get("uid") or candidate.get("node_id") or "")
+        self.selected_candidate = copy.deepcopy(dict(candidate))
+        self.used_fallback = False
+
+    def to_dict(self, *, include_candidate: bool = False, include_raw_response: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ablation": "disable_vlm_topk",
+            "selected_index": self.selected_index,
+            "selected_uid": self.selected_uid,
+        }
+        if include_candidate:
+            payload["selected_candidate"] = copy.deepcopy(self.selected_candidate)
+        if include_raw_response:
+            payload["raw_response"] = ""
+        return payload
+
+
+class _Top1BypassReranker:
+    selection_mode = "force_single"
+
+    def rerank(self, _instruction: str, candidates: Sequence[Mapping[str, Any]]) -> _Top1BypassRerankResult:
+        return _Top1BypassRerankResult(candidates[0])
+
+
+def prepare_dual_anchor_plan(
+    adapter: Any,
+    route: Mapping[str, Any],
+    recall_policy: str,
+    *,
+    disable_vlm_topk: bool = False,
+):
     from membridge.habitat_runtime.level3_adaptation import _top3_prompt_for_recall_scopes
     from membridge.habitat_runtime.level3_dual_anchor import (
         DualAnchorNavigationState,
@@ -407,19 +440,22 @@ def prepare_dual_anchor_plan(adapter: Any, route: Mapping[str, Any], recall_poli
     if parsed is None:
         raise RuntimeError("missing live Level-3 instruction parse")
     vocabulary = adapter.runtime_query_vocabulary or {}
-    prompt, _ = _top3_prompt_for_recall_scopes(
-        [segment.recall_scope for segment in parsed.segments[:2]],
-        recall_policy=recall_policy,
-    )
-    image_root = str(getattr(adapter, "preload_dir", "") or adapter.pipeline.run_dir)
-    reranker = VLMTop3Reranker(
-        OpenAICompatibleVLMClient.from_env(),
-        image_preparer=CandidateImagePreparer(session_dir=image_root, image_mode="frame_box"),
-        fallback_policy="top1",
-        selection_mode="force_single",
-        system_prompt=prompt,
-        max_tokens=2048,
-    )
+    if disable_vlm_topk:
+        reranker: Any = _Top1BypassReranker()
+    else:
+        prompt, _ = _top3_prompt_for_recall_scopes(
+            [segment.recall_scope for segment in parsed.segments[:2]],
+            recall_policy=recall_policy,
+        )
+        image_root = str(getattr(adapter, "preload_dir", "") or adapter.pipeline.run_dir)
+        reranker = VLMTop3Reranker(
+            OpenAICompatibleVLMClient.from_env(),
+            image_preparer=CandidateImagePreparer(session_dir=image_root, image_mode="frame_box"),
+            fallback_policy="top1",
+            selection_mode="force_single",
+            system_prompt=prompt,
+            max_tokens=2048,
+        )
     planner = DualAnchorRecallPlanner(
         adapter,
         reranker,
@@ -427,10 +463,17 @@ def prepare_dual_anchor_plan(adapter: Any, route: Mapping[str, Any], recall_poli
         room_aliases=vocabulary.get("room_aliases") or {},
         canonical_labels=vocabulary.get("labels") or (),
         recall_policy=recall_policy,
+        require_exact_top3=not disable_vlm_topk,
     )
     try:
         plan = planner.plan(parsed)
     except InsufficientProvenanceTop3 as exc:
+        if disable_vlm_topk:
+            return {
+                "status": "fallback",
+                "reason": f"anchor{exc.anchor_index}_sg_retrieval_empty",
+                "anchor_index": exc.anchor_index,
+            }
         raise RuntimeError(
             "sg_retrieval_did_not_return_exact_top3: "
             f"anchor {exc.anchor_index} retrieved {len(exc.candidates)}, expected 3"
@@ -445,7 +488,11 @@ def prepare_dual_anchor_plan(adapter: Any, route: Mapping[str, Any], recall_poli
         }
     payload = plan.to_dict()
     payload["status"] = "ready"
-    payload["reason"] = "live_instruction_parse_plus_live_vlm_top3"
+    payload["reason"] = (
+        "live_instruction_parse_plus_top1_ablation"
+        if disable_vlm_topk
+        else "live_instruction_parse_plus_live_vlm_top3"
+    )
     payload["state"] = DualAnchorNavigationState(plan.selected_targets)
     payload["plan"] = plan
     return payload
