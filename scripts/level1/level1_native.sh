@@ -157,6 +157,8 @@ run_other_role() {
     flags+=" --max-steps ${MAX_STEPS} --num-shards ${#WORKERS[@]} --shard-index ${shard}"
     [[ "${dry}" == 1 ]] && flags+=" --dry-run"
     [[ -n "${SESSION_ID:-}" ]] && flags+=" --session-id ${SESSION_ID}"
+    [[ "${SKIP_EXISTING:-0}" == 1 ]] && flags+=" --skip-existing"
+    [[ "${CONTINUE_ON_ERROR:-0}" == 1 ]] && flags+=" --continue-on-error"
     local logf="${output}/logs/shard$(printf '%02d' "${shard}").log"
     if [[ "${MODEL_KEY}" == "janus" ]]; then
       [[ "${worker}" =~ ^[0-9]+,[0-9]+$ ]] || die "GPU pair must be FIRST,SECOND: ${worker}"

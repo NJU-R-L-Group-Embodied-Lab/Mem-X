@@ -192,6 +192,8 @@ launch_discrete_ep0_shard() {
   local flags="--nav-model ${MODEL_KEY} --dataset ${DATASET_EP0} --output-root ${native}"
   flags+=" --max-steps ${MAX_STEPS} --num-shards ${#WORKERS[@]} --shard-index ${shard}"
   [[ -n "${SESSION_ID:-}" ]] && flags+=" --session-id ${SESSION_ID}"
+  [[ "${SKIP_EXISTING:-0}" == 1 ]] && flags+=" --skip-existing"
+  [[ "${CONTINUE_ON_ERROR:-0}" == 1 ]] && flags+=" --continue-on-error"
   if [[ "${MODEL_KEY}" == "janus" ]]; then
     [[ "${worker}" =~ ^[0-9]+,[0-9]+(,[0-9]+)?$ ]] || die "Janus GPUs must be FIRST,SECOND[,MEMORY]: ${worker}"
     JANUSVLN_VGGT_DEVICE=cuda:0 JANUSVLN_LANGUAGE_DEVICE=cuda:1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \

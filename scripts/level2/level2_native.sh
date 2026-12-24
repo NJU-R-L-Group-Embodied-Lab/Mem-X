@@ -120,6 +120,8 @@ run_other_role() {
     flags+=" --cache-root ${RUN_ROOT} --max-steps ${MAX_STEPS} --num-shards ${#WORKERS[@]} --shard-index ${shard}"
     [[ "${dry}" == 1 ]] && flags+=" --dry-run"
     [[ -n "${SESSION_ID:-}" ]] && flags+=" --session-id ${SESSION_ID}"
+    [[ "${SKIP_EXISTING:-0}" == 1 ]] && flags+=" --skip-existing"
+    [[ "${CONTINUE_ON_ERROR:-0}" == 1 ]] && flags+=" --continue-on-error"
     if [[ "${MODEL_KEY}" == "janus" ]]; then
       [[ "${worker}" =~ ^[0-9]+,[0-9]+$ ]] || die "GPU pair must be FIRST,SECOND: ${worker}"
       JANUSVLN_VGGT_DEVICE=cuda:0 JANUSVLN_LANGUAGE_DEVICE=cuda:1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \

@@ -265,6 +265,8 @@ def main() -> int:
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--session-id")
+    parser.add_argument("--skip-existing", action="store_true")
+    parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--world-poses",
@@ -290,8 +292,13 @@ def main() -> int:
         return 0
     cache_root = (args.cache_root or args.output_root.parent).resolve()
     stage = STAGE[args.role]
+    failed = 0
     for episode in episodes:
         session_id = session_id_of(episode)
+        dest = args.output_root / "sessions" / session_id / "stages" / stage / "rollout.json"
+        if args.skip_existing and dest.is_file():
+            print(f"[l2-native] skip {args.nav_model} {session_id} {args.role}", flush=True)
+            continue
         reset = True
         previous = PREVIOUS_ROLE.get(args.role)
         if args.nav_model == "janus" and previous:
@@ -299,7 +306,18 @@ def main() -> int:
             if path.is_file():
                 load_janus_cache(policy, path)
                 reset = False
-        payload = run_episode(env, policy, episode, args.max_steps, reset, args.world_poses)
+        try:
+            payload = run_episode(env, policy, episode, args.max_steps, reset, args.world_poses)
+        except Exception as exc:
+            failed += 1
+            print(
+                f"[l2-native] FAIL {args.nav_model} {session_id} {args.role}: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            if not args.continue_on_error:
+                raise
+            continue
         if args.nav_model != "janus":
             chain = "cleared_each_episode"
         elif args.role in {"ep3", "ep4"}:
@@ -307,7 +325,6 @@ def main() -> int:
         else:
             chain = "EP0 -> M0 -> EP1 -> M1 -> EP2 -> M2"
         payload["memory_chain"] = chain
-        dest = args.output_root / "sessions" / session_id / "stages" / stage / "rollout.json"
         write_rollout(dest, payload)
         if args.nav_model == "janus":
             save_janus_cache(policy, cache_path(cache_root, session_id, args.role))
@@ -317,7 +334,7 @@ def main() -> int:
             flush=True,
         )
     env.close()
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

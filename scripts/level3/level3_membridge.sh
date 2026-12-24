@@ -194,6 +194,8 @@ run_role() {
     esac
     extra+=(--max-steps "${max_steps}")
     [[ -n "${SESSION_ID:-}" ]] && extra+=(--session-id "${SESSION_ID}")
+    [[ "${SKIP_EXISTING:-0}" == 1 ]] && extra+=(--skip-existing)
+    [[ "${CONTINUE_ON_ERROR:-0}" == 1 ]] && extra+=(--continue-on-error)
     if [[ "${role}" != "ep0" && -n "${LIMIT:-}" ]]; then
       extra+=(--limit "${LIMIT}")
     fi
