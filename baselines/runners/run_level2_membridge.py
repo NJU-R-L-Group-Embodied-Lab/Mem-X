@@ -166,11 +166,11 @@ def memory_is_local(memory: Path) -> bool:
     return frame in {"ep0_local", "ep0_local_after_lock"}
 
 
-def enable_live_semantic_update() -> None:
-    """SAM3 and DINOv3 stay on, and the navigation map keeps updating."""
+def enable_live_semantic_update(mode: str = "full") -> None:
+    """Configure live semantic/navigation memory continuation according to mode."""
     from run_ep2_memory_janus import apply_ep2_update_memory
 
-    apply_ep2_update_memory("full")
+    apply_ep2_update_memory(mode)
     os.environ.update(
         {
             "INHERIT_SG_SAM3_CKPT": os.environ.get("MODELS_DIR", "") + "/facebook/sam3/sam3.pt",
@@ -236,11 +236,15 @@ def publish_stage(adapter, memory: Path, stage_dir: Path, record: dict, locked: 
         )
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     else:
-        try:
-            adapter.abort_episode()
-        except Exception:
-            pass
-        shutil.copytree(memory, stage_dir)
+        if adapter is not None:
+            try:
+                adapter.abort_episode()
+            except Exception:
+                pass
+        if memory.is_dir():
+            shutil.copytree(memory, stage_dir)
+        else:
+            stage_dir.mkdir(parents=True, exist_ok=True)
     (stage_dir / "rollout.json").write_text(
         json.dumps(record, ensure_ascii=False), encoding="utf-8"
     )
@@ -249,11 +253,12 @@ def publish_stage(adapter, memory: Path, stage_dir: Path, record: dict, locked: 
 def step_action(env, adapter, observations, action: int):
     observations = env.step(int(action))
     pose = pose_from_env(env, 0, 0)
-    observe = getattr(adapter, "_l2_observe", None)
-    if observe is not None:
-        observe(observations, pose)
-    else:
-        adapter.process_observation(memory_observation(observations, pose), step=0)
+    if adapter is not None:
+        observe = getattr(adapter, "_l2_observe", None)
+        if observe is not None:
+            observe(observations, pose)
+        else:
+            adapter.process_observation(memory_observation(observations, pose), step=0)
     return observations, pose
 
 
@@ -334,7 +339,8 @@ def select_initial_navigation_phase(
     return f"{nav}_native", instruction, None, lock_reason
 
 
-def run_one(env, habitat_config, policy, episode, args) -> None:
+def run_one(env, habitat_config, policy, episode, args) -> bool:
+    noloc = bool(getattr(args, "disable_localization", False))
     session_id = task_id_of(episode)
     stage = STAGE_DIR[args.role]
     memory_stage = MEMORY_DIR[args.role]
@@ -343,7 +349,9 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     dest = stage_dir / "rollout.json"
     if dest.is_file():
         print(f"[l2-{args.role}-mb] skip {session_id}", flush=True)
-        return
+        return False
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
     memory = memory_root / "sessions" / session_id / "stages" / memory_stage
     env.episode_iterator = _Repeat(episode)
     observations = env.reset()
@@ -356,41 +364,11 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     )
     work = args.output_root / ".working" / session_id
     work.mkdir(parents=True, exist_ok=True)
-    local_memory = memory_is_local(memory)
-    install_memory_environment(args, work, memory)
-    enable_live_semantic_update()
+    local_memory = memory_is_local(memory) if memory.is_dir() else True
     if getattr(args, "disable_frontier_exploration", False):
         os.environ["LIFELONG_SG_EXPLORATION_ENABLE"] = "0"
-    from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
-
-    adapter = OnlineINHeritSGBuilder(
-        sensor_memory_config(habitat_config, args.sim_gpu_id),
-        width=int(np.asarray(observations["rgb"]).shape[1]),
-        height=int(np.asarray(observations["rgb"]).shape[0]),
-        save_dir=str(work),
-        device=args.device,
-    )
-    adapter.start_episode(
-        str(episode.episode_id), scene_id=str(episode.scene_id), source_episode_id=str(episode.episode_id)
-    )
-    if hasattr(policy, "set_local_origin"):
-        policy.set_local_origin(ep1_start.xyz, ep1_start.yaw)
-    policy.begin_episode([0.0, float(pose["position"][1]), 0.0], 0.0)
-
     instruction = instruction_of(episode)
-    route = parse_level2_instruction(instruction)
-    recall = {"status": "fallback", "reason": route.get("reason", "parse_failed")}
-    if route.get("status") == "ready":
-        try:
-            recall = prepare_recall_plan(
-                adapter,
-                route,
-                disable_vlm_topk=bool(getattr(args, "disable_vlm_topk", False)),
-            )
-        except Exception as exc:
-            recall = {"status": "fallback", "reason": f"recall_failed:{type(exc).__name__}", "error": str(exc)}
-    sg_hit = recall.get("status") == "ready" and recall.get("selected_candidate")
-
+    nav = getattr(policy, "nav_name", "etpnav")
     poses = [pose]
     actions: list[str] = []
     locked = False
@@ -400,87 +378,129 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
     lock_reason = "not_attempted"
     best_inlier = 0
     mode = None
-    nav = getattr(policy, "nav_name", "etpnav")
     phase = f"{nav}_native"
     active = instruction
-    window: deque = deque(maxlen=QUERY_WINDOW)
-    mem_feats = map_sp = None
-    # Every episode is localized. Loc-SR uses all 238 as the denominator.
-    map_frames, ep0_start = replay_ep0_map(env, episode, session_id, args.ep0_rollout_root)
-    env.episode_iterator = _Repeat(episode)
-    observations = env.reset()
-    pose = pose_from_env(env, 0, 0)
-    poses = [pose]
-    ep1_start = EpisodeStart(
-        xyz=np.asarray(pose["position"], dtype=np.float64),
-        yaw=float(yaw_from_xyzw(pose["rotation_xyzw"])),
-        episode_id=str(episode.episode_id),
-        role=args.role,
-    )
-    if hasattr(policy, "set_local_origin"):
-        policy.set_local_origin(ep1_start.xyz, ep1_start.yaw)
-    policy.begin_episode([0.0, float(pose["position"][1]), 0.0], 0.0)
-    pending: list = []
+    target_info = None
 
-    def aligned_observation(observations, pose):
-        pos, yaw = ep0_local_pose(
-            transform, pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]), ep1_start
-        )
-        observation = memory_observation(observations, pose)
-        observation["position"] = np.asarray(pos, dtype=np.float32)
-        observation["heading"] = np.asarray([yaw], dtype=np.float32)
-        return observation
-
-    def observe_memory(observations, pose) -> None:
-        if local_memory and not (locked and transform is not None):
-            rgb = np.asarray(observations["rgb"], dtype=np.uint8)[..., :3].copy()
-            depth = np.asarray(observations["depth"], dtype=np.float32)
-            if depth.ndim == 3:
-                depth = depth[..., 0]
-            pending.append(({"rgb": rgb, "depth": depth.copy()}, pose))
-            return
-        if local_memory:
-            adapter.process_observation(aligned_observation(observations, pose), step=0)
-            return
-        adapter.process_observation(memory_observation(observations, pose), step=0)
-
-    def flush_pending() -> None:
-        frames = list(pending)
-        pending.clear()
-        for stored_observations, stored_pose in frames:
-            adapter.process_observation(
-                aligned_observation(stored_observations, stored_pose), step=0
-            )
-
-    adapter._l2_observe = observe_memory
-    observe_memory(observations, pose)
-    models()
-    mem_feats = encode_rgbs([frame.rgb for frame in map_frames])
-    map_sp = extract_map_superpoint(map_frames)
-    last_best = None
-
-    def try_lock(frame) -> bool:
-        nonlocal locked, transform, lock_reason, best_inlier, last_best
-        ok, reason, best = try_lock_frame(
-            frame, map_frames, mem_feats, map_sp, query_window=list(window)
-        )
-        last_best = best
-        best_inlier = max(best_inlier, int(getattr(best, "n_inlier", 0) or 0))
-        lock_reason = reason
-        if ok and best.transform is not None:
-            locked = True
-            transform = best.transform
-            if local_memory:
-                flush_pending()
-            return True
-        return False
-
-    frame = live_frame(observations, pose, ep1_start, 0)
-    window.append(frame)
-    if getattr(args, "disable_localization", False):
+    if noloc:
+        adapter = None
+        navigator = None
+        ep0_start = ep1_start
+        map_frames = []
+        route = {"status": "skipped", "reason": "localization_disabled"}
+        recall = {"status": "fallback", "reason": "localization_disabled"}
+        sg_hit = False
         mode = "disabled"
         lock_reason = "localization_disabled"
+        if hasattr(policy, "set_local_origin"):
+            policy.set_local_origin(ep1_start.xyz, ep1_start.yaw)
+        policy.begin_episode([0.0, float(pose["position"][1]), 0.0], 0.0)
     else:
+        install_memory_environment(args, work, memory)
+        enable_live_semantic_update(getattr(args, "update_memory", "full"))
+        from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
+
+        adapter = OnlineINHeritSGBuilder(
+            sensor_memory_config(habitat_config, args.sim_gpu_id),
+            width=int(np.asarray(observations["rgb"]).shape[1]),
+            height=int(np.asarray(observations["rgb"]).shape[0]),
+            save_dir=str(work),
+            device=args.device,
+        )
+        adapter.start_episode(
+            str(episode.episode_id), scene_id=str(episode.scene_id), source_episode_id=str(episode.episode_id)
+        )
+        if hasattr(policy, "set_local_origin"):
+            policy.set_local_origin(ep1_start.xyz, ep1_start.yaw)
+        policy.begin_episode([0.0, float(pose["position"][1]), 0.0], 0.0)
+
+        route = parse_level2_instruction(instruction)
+        recall = {"status": "fallback", "reason": route.get("reason", "parse_failed")}
+        if route.get("status") == "ready":
+            try:
+                recall = prepare_recall_plan(
+                    adapter,
+                    route,
+                    disable_vlm_topk=bool(getattr(args, "disable_vlm_topk", False)),
+                )
+            except Exception as exc:
+                recall = {"status": "fallback", "reason": f"recall_failed:{type(exc).__name__}", "error": str(exc)}
+        sg_hit = recall.get("status") == "ready" and recall.get("selected_candidate")
+
+        window: deque = deque(maxlen=QUERY_WINDOW)
+        mem_feats = map_sp = None
+        # Every episode is localized. Loc-SR uses all 238 as the denominator.
+        map_frames, ep0_start = replay_ep0_map(env, episode, session_id, args.ep0_rollout_root)
+        env.episode_iterator = _Repeat(episode)
+        observations = env.reset()
+        pose = pose_from_env(env, 0, 0)
+        poses = [pose]
+        ep1_start = EpisodeStart(
+            xyz=np.asarray(pose["position"], dtype=np.float64),
+            yaw=float(yaw_from_xyzw(pose["rotation_xyzw"])),
+            episode_id=str(episode.episode_id),
+            role=args.role,
+        )
+        if hasattr(policy, "set_local_origin"):
+            policy.set_local_origin(ep1_start.xyz, ep1_start.yaw)
+        policy.begin_episode([0.0, float(pose["position"][1]), 0.0], 0.0)
+        pending: list = []
+
+        def aligned_observation(observations, pose):
+            pos, yaw = ep0_local_pose(
+                transform, pose["position"], yaw_from_xyzw(pose["rotation_xyzw"]), ep1_start
+            )
+            observation = memory_observation(observations, pose)
+            observation["position"] = np.asarray(pos, dtype=np.float32)
+            observation["heading"] = np.asarray([yaw], dtype=np.float32)
+            return observation
+
+        def observe_memory(observations, pose) -> None:
+            if local_memory and not (locked and transform is not None):
+                rgb = np.asarray(observations["rgb"], dtype=np.uint8)[..., :3].copy()
+                depth = np.asarray(observations["depth"], dtype=np.float32)
+                if depth.ndim == 3:
+                    depth = depth[..., 0]
+                pending.append(({"rgb": rgb, "depth": depth.copy()}, pose))
+                return
+            if local_memory:
+                adapter.process_observation(aligned_observation(observations, pose), step=0)
+                return
+            adapter.process_observation(memory_observation(observations, pose), step=0)
+
+        def flush_pending() -> None:
+            frames = list(pending)
+            pending.clear()
+            for stored_observations, stored_pose in frames:
+                adapter.process_observation(
+                    aligned_observation(stored_observations, stored_pose), step=0
+                )
+
+        adapter._l2_observe = observe_memory
+        observe_memory(observations, pose)
+        models()
+        mem_feats = encode_rgbs([frame.rgb for frame in map_frames])
+        map_sp = extract_map_superpoint(map_frames)
+        last_best = None
+
+        def try_lock(frame) -> bool:
+            nonlocal locked, transform, lock_reason, best_inlier, last_best
+            ok, reason, best = try_lock_frame(
+                frame, map_frames, mem_feats, map_sp, query_window=list(window)
+            )
+            last_best = best
+            best_inlier = max(best_inlier, int(getattr(best, "n_inlier", 0) or 0))
+            lock_reason = reason
+            if ok and best.transform is not None:
+                locked = True
+                transform = best.transform
+                if local_memory:
+                    flush_pending()
+                return True
+            return False
+
+        frame = live_frame(observations, pose, ep1_start, 0)
+        window.append(frame)
         mode = "start-spin"
         if try_lock(frame):
             mode = "start-spin+geom"
@@ -497,7 +517,12 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
                     mode = "start-spin+geom"
                     break
         last_try = (frame.x, frame.z)
-        while (not locked) and (not env.episode_over) and len(actions) < args.max_steps:
+        while (
+            (not getattr(args, "disable_frontier_exploration", False))
+            and (not locked)
+            and (not env.episode_over)
+            and len(actions) < args.max_steps
+        ):
             frame = live_frame(observations, pose, ep1_start, len(actions))
             window.append(frame)
             moved = math.hypot(frame.x - last_try[0], frame.z - last_try[1]) >= LOCK_EVERY_M
@@ -532,11 +557,19 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
             observations, pose = step_action(env, adapter, observations, int(Actions.MOVE_FORWARD))
             actions.append("LOC:MOVE_FORWARD")
             poses.append(pose)
-    if locked and transform is not None:
-        gt = gt_ep1_to_ep0(ep0_start.xyz, ep0_start.yaw, ep1_start.xyz, ep1_start.yaw)
-        err_t, err_yaw = se2_error(transform, gt)
-        err_y = math.degrees(err_yaw)
-        ok_useful = bool(err_t <= 0.25 and abs(err_y) <= 10.0)
+        if locked and transform is not None:
+            gt = gt_ep1_to_ep0(ep0_start.xyz, ep0_start.yaw, ep1_start.xyz, ep1_start.yaw)
+            err_t, err_yaw = se2_error(transform, gt)
+            err_y = math.degrees(err_yaw)
+            ok_useful = bool(err_t <= 0.25 and abs(err_y) <= 10.0)
+
+        navigator = MemoryNavigator(
+            adapter=adapter,
+            env=env,
+            habitat_config=habitat_config,
+            decision_log=work / "sg_navigation_decisions.jsonl",
+        )
+        navigator.current_episode_id = str(episode.episode_id)
 
     def planner_pose():
         return compute_planner_pose(
@@ -548,35 +581,30 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
             ep0_start=ep0_start,
         )
 
-    navigator = MemoryNavigator(
-        adapter=adapter,
-        env=env,
-        habitat_config=habitat_config,
-        decision_log=work / "sg_navigation_decisions.jsonl",
-    )
-    navigator.current_episode_id = str(episode.episode_id)
-    init_plan_pos, init_plan_yaw = planner_pose()
-    phase, active, target_info, lock_reason = select_initial_navigation_phase(
-        sg_hit=bool(sg_hit),
-        locked=locked,
-        transform=transform,
-        local_memory=local_memory,
-        navigator=navigator,
-        recall=recall,
-        route=route,
-        instruction=instruction,
-        nav=nav,
-        lock_reason=lock_reason,
-        plan_pos=init_plan_pos,
-        plan_yaw=init_plan_yaw,
-        step=len(actions),
-    )
+    if navigator is not None:
+        init_plan_pos, init_plan_yaw = planner_pose()
+        phase, active, target_info, lock_reason = select_initial_navigation_phase(
+            sg_hit=bool(sg_hit),
+            locked=locked,
+            transform=transform,
+            local_memory=local_memory,
+            navigator=navigator,
+            recall=recall,
+            route=route,
+            instruction=instruction,
+            nav=nav,
+            lock_reason=lock_reason,
+            plan_pos=init_plan_pos,
+            plan_yaw=init_plan_yaw,
+            step=len(actions),
+        )
 
     anchor_reached = False
     while (not env.episode_over) and len(actions) < args.max_steps:
         plan_pos, plan_yaw = planner_pose()
         local_pos, local_yaw = episode_local_pose(pose, ep1_start)
-        navigator.update_pose(plan_pos, plan_yaw, len(actions))
+        if navigator is not None:
+            navigator.update_pose(plan_pos, plan_yaw, len(actions))
         if phase == "sg_navigation":
             reached = navigator._sg_nav_reached_reason(
                 step=len(actions),
@@ -676,7 +704,7 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
             "sg_hit": bool(sg_hit),
         },
         "local_memory": local_memory,
-        "memory_update": "full",
+        "memory_update": "off" if noloc else getattr(args, "update_memory", "full"),
     }
     publish_stage(adapter, memory, stage_dir, record, locked, args.role)
     print(
@@ -684,6 +712,7 @@ def run_one(env, habitat_config, policy, episode, args) -> None:
         f"ok={ok_useful} sg={bool(sg_hit)} steps={len(actions)}",
         flush=True,
     )
+    return True
 
 
 def main() -> int:
@@ -724,8 +753,13 @@ def main() -> int:
     parser.add_argument("--disable-vlm-topk", action="store_true")
     parser.add_argument("--disable-localization", action="store_true")
     parser.add_argument("--disable-frontier-exploration", action="store_true")
+    parser.add_argument(
+        "--update-memory",
+        choices=("off", "nav", "full"),
+        default="full",
+    )
+    parser.add_argument("--max-new-episodes", type=int, default=0)
     args = parser.parse_args()
-    args.update_memory = "full"
     args.turn_angle = 30.0
     args.bert_path = args.bert_path.resolve()
     args.m0_root = args.m0_root.resolve()
@@ -760,13 +794,17 @@ def main() -> int:
         print(json.dumps({"role": args.role, "selected": len(episodes), "turn_angle": 30}), flush=True)
         return 0
     failed = 0
+    ran_new = 0
     for episode in episodes:
+        if args.max_new_episodes > 0 and ran_new >= args.max_new_episodes:
+            break
         try:
             if args.nav_model == "janus":
                 import torch
 
                 torch.cuda.empty_cache()
-            run_one(env, habitat_config, policy, episode, args)
+            if run_one(env, habitat_config, policy, episode, args):
+                ran_new += 1
         except Exception:
             failed += 1
             traceback.print_exc()

@@ -875,23 +875,25 @@ def load_tasks(args: argparse.Namespace) -> list[dict[str, Any]]:
             continue
         m0 = args.m0_root / "sessions" / task_id / "stages/M0"
         m1 = args.m1_root / "sessions" / task_id / "stages/M1"
-        lack = [name for name in CORE_M0_FILES if not (m0 / name).is_file()]
-        if not (m0 / "frames" / "confirmed_keyframes.jsonl").is_file():
-            lack.append("M0/frames/confirmed_keyframes.jsonl")
+        lack = []
         map_frame = "ep0_local"
-        if not (m0 / "ep0_local_origin.json").is_file():
-            keyframe = {}
-            keyframe_path = m0 / "frames" / "confirmed_keyframes.jsonl"
-            if keyframe_path.is_file():
-                for line in keyframe_path.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        keyframe = json.loads(line)
-                        break
-            if keyframe.get("coordinate_frame") in (None, "habitat_world"):
-                map_frame = "habitat_world"
-            else:
-                lack.append("M0/ep0_local_origin.json")
-        lack += [f"M1/{name}" for name in janus_l3.CORE_M1_FILES if not (m1 / name).is_file()]
+        if not getattr(args, "disable_localization", False):
+            lack = [name for name in CORE_M0_FILES if not (m0 / name).is_file()]
+            if not (m0 / "frames" / "confirmed_keyframes.jsonl").is_file():
+                lack.append("M0/frames/confirmed_keyframes.jsonl")
+            if not (m0 / "ep0_local_origin.json").is_file():
+                keyframe = {}
+                keyframe_path = m0 / "frames" / "confirmed_keyframes.jsonl"
+                if keyframe_path.is_file():
+                    for line in keyframe_path.read_text(encoding="utf-8").splitlines():
+                        if line.strip():
+                            keyframe = json.loads(line)
+                            break
+                if keyframe.get("coordinate_frame") in (None, "habitat_world"):
+                    map_frame = "habitat_world"
+                else:
+                    lack.append("M0/ep0_local_origin.json")
+            lack += [f"M1/{name}" for name in janus_l3.CORE_M1_FILES if not (m1 / name).is_file()]
         if lack:
             missing.append(f"{task_id}: {lack}")
             continue
@@ -1122,41 +1124,51 @@ def ep1_did_lock(m1: Path, lock_table: Mapping[str, bool] | None = None) -> bool
 
 
 def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any]:
-    from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
-
+    noloc = bool(getattr(args, "disable_localization", False))
     session_id, episode_id = row["session_id"], row["episode_id"]
     destination = args.output_root / "sessions" / session_id / "stages/M2"
-    if destination.exists() and not args.skip_existing:
-        raise FileExistsError(f"M2 already exists: {destination}")
+    if destination.exists():
+        if not args.skip_existing:
+            raise FileExistsError(f"M2 already exists: {destination}")
+        if not (destination / "rollout.json").is_file():
+            shutil.rmtree(destination, ignore_errors=True)
     work_root = args.output_root / ".working" / f"{session_id}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     work_root.mkdir(parents=True)
-    janus_l3.install_ep2_memory_environment(args, work_root, row["m1"])
     if getattr(args, "disable_frontier_exploration", False):
         os.environ["LIFELONG_SG_EXPLORATION_ENABLE"] = "0"
 
     env.episode_iterator = RepeatEpisodeIterator(episode)
     observations = env.reset()
     initial_pose = pose_from_env(env, 0, 0)
-    adapter = OnlineINHeritSGBuilder(
-        sensor_memory_config_from_protocol(args.sim_gpu_id),
-        width=loc.etp.PROTOCOL_WIDTH,
-        height=loc.etp.PROTOCOL_HEIGHT,
-        save_dir=str(work_root),
-        device=args.device,
-    )
-    adapter.start_episode(episode_id, scene_id=str(episode.scene_id), source_episode_id=episode_id)
-    run_dir = Path(adapter.pipeline.run_dir).resolve()
+    if noloc:
+        adapter = None
+        navigator = None
+        run_dir = work_root
+        ep0_start = None
+    else:
+        from membridge.habitat_runtime.online_adapter import OnlineINHeritSGBuilder
 
-    navigator = MemoryNavigator(
-        adapter=adapter,
-        env=env,
-        habitat_config=habitat_config,
-        decision_log=run_dir / "sg_navigation_decisions.jsonl",
-    )
-    navigator.current_episode_id = episode_id
-    disable_navmesh_for_ep0_local(navigator)
+        janus_l3.install_ep2_memory_environment(args, work_root, row["m1"])
+        adapter = OnlineINHeritSGBuilder(
+            sensor_memory_config_from_protocol(args.sim_gpu_id),
+            width=loc.etp.PROTOCOL_WIDTH,
+            height=loc.etp.PROTOCOL_HEIGHT,
+            save_dir=str(work_root),
+            device=args.device,
+        )
+        adapter.start_episode(episode_id, scene_id=str(episode.scene_id), source_episode_id=episode_id)
+        run_dir = Path(adapter.pipeline.run_dir).resolve()
 
-    ep0_start = loc.load_ep0_start(row["m0"], session_id)
+        navigator = MemoryNavigator(
+            adapter=adapter,
+            env=env,
+            habitat_config=habitat_config,
+            decision_log=run_dir / "sg_navigation_decisions.jsonl",
+        )
+        navigator.current_episode_id = episode_id
+        disable_navmesh_for_ep0_local(navigator)
+        ep0_start = loc.load_ep0_start(row["m0"], session_id)
+
     heading0 = yaw_from_xyzw(initial_pose["rotation_xyzw"])
     ep2_live = EpisodeStart(
         xyz=np.asarray(initial_pose["position"], dtype=np.float64),
@@ -1168,9 +1180,9 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
         gridmm.set_local_origin(ep2_live.xyz, ep2_live.yaw)
     gridmm.begin_episode([0.0, float(initial_pose["position"][1]), 0.0], 0.0)
 
-    lock_table = load_ep1_lock_table(getattr(args, "ep1_lock_file", None))
-    ep1_locked = ep1_did_lock(row["m1"], lock_table)
-    if ep1_locked and not getattr(args, "disable_localization", False):
+    lock_table = load_ep1_lock_table(getattr(args, "ep1_lock_file", None)) if not noloc else {}
+    ep1_locked = False if noloc else ep1_did_lock(row["m1"], lock_table)
+    if ep1_locked and not noloc:
         route = janus_l3.parse_level3_instruction_live(row["instruction"])
         route["task_id"] = row["session_id"]
         row["route"] = route
@@ -1185,7 +1197,7 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
         recall_plan = {
             "status": "fallback",
             "reason": "localization_disabled"
-            if getattr(args, "disable_localization", False)
+            if noloc
             else "ep1_not_locked",
         }
     persistable = {key: value for key, value in recall_plan.items() if key not in {"state", "plan"}}
@@ -1220,14 +1232,19 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
     rgbd_buf: list[dict[str, Any]] = []
     obs_holder = {"obs": observations}
     occ = IncrementalOccupancy()
-    map_frames = loc.load_m0_local_frames(row["m0"], session_id)
-    models()
-    map_pack = (
-        map_frames,
-        encode_rgbs([frame.rgb for frame in map_frames]),
-        extract_map_superpoint(map_frames),
-    )
-    mem_feats = map_pack[1]
+    if noloc:
+        map_frames = []
+        map_pack = ([], None, None)
+        mem_feats = None
+    else:
+        map_frames = loc.load_m0_local_frames(row["m0"], session_id)
+        models()
+        map_pack = (
+            map_frames,
+            encode_rgbs([frame.rgb for frame in map_frames]),
+            extract_map_superpoint(map_frames),
+        )
+        mem_feats = map_pack[1]
     views = []
     spin_base = None
     pref_yaw = None
@@ -1362,6 +1379,8 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
             spinning = False
 
     def buffer_obs(pose) -> None:
+        if noloc:
+            return
         rgb, depth = loc.copy_rgbd(obs_holder["obs"])
         rgbd_buf.append({"rgb": rgb, "depth": depth, "pose": copy.deepcopy(pose)})
         if locked and transform is not None:
@@ -1372,6 +1391,8 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
 
     def after_progress(force: bool = False) -> None:
         nonlocal traveled, prev_xz, lock_mode
+        if noloc:
+            return
         frame = loc.live_frame(obs_holder["obs"], poses[-1], ep2_live, len(executed_actions))
         occ.add_frame(frame)
         if prev_xz is not None:
@@ -1688,14 +1709,14 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
             kind="sg",
         )
 
-    rgb0, depth0 = loc.copy_rgbd(observations)
-    rgbd_buf.append({"rgb": rgb0, "depth": depth0, "pose": copy.deepcopy(initial_pose)})
-    frame0 = loc.live_frame(observations, initial_pose, ep2_live, 0)
-    occ.add_frame(frame0)
-    last_xz = (frame0.x, frame0.z)
-    prev_xz = (frame0.x, frame0.z)
-    query_win.append(frame0)
-    if not getattr(args, "disable_localization", False):
+    if not noloc:
+        rgb0, depth0 = loc.copy_rgbd(observations)
+        rgbd_buf.append({"rgb": rgb0, "depth": depth0, "pose": copy.deepcopy(initial_pose)})
+        frame0 = loc.live_frame(observations, initial_pose, ep2_live, 0)
+        occ.add_frame(frame0)
+        last_xz = (frame0.x, frame0.z)
+        prev_xz = (frame0.x, frame0.z)
+        query_win.append(frame0)
         if maybe_lock(frame0):
             lock_mode = "start+geom"
         elif should_extra_spin():
@@ -1786,8 +1807,8 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
                     sg_ingested and args.update_memory != "off"
                 ),
                 "trajectory_graph_updated": bool(sg_ingested and args.update_memory != "off"),
-                "memory_update": args.update_memory,
-                "sam3_loaded": bool(args.update_memory == "full"),
+                "memory_update": "off" if noloc else args.update_memory,
+                "sam3_loaded": bool(not noloc and args.update_memory == "full"),
                 "dinov3_loaded": False,
                 "aligned_to_m0_after_lock": bool(sg_ingested),
             },
@@ -1834,7 +1855,7 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
             adapter.finish_episode()
             if adapter.failed:
                 raise RuntimeError("memory_module marked EP2 increment failed")
-        else:
+        elif adapter is not None:
             try:
                 adapter.abort_episode()
             except Exception:
@@ -1864,16 +1885,20 @@ def run_one(*, env, habitat_config, episode, row, gridmm, args) -> dict[str, Any
             if gm.is_file():
                 shutil.copy2(gm, destination / "graphmap.pt")
         else:
-            shutil.copytree(row["m1"], destination)
+            if row["m1"].is_dir():
+                shutil.copytree(row["m1"], destination)
+            else:
+                destination.mkdir(parents=True, exist_ok=True)
             atomic_json(destination / "rollout.json", result)
             atomic_json(run_dir / "recall_plan.json", persistable)
             if (run_dir / "recall_plan.json").is_file():
                 shutil.copy2(run_dir / "recall_plan.json", destination / "recall_plan.json")
     except Exception:
-        try:
-            adapter.abort_episode()
-        except Exception:
-            pass
+        if adapter is not None:
+            try:
+                adapter.abort_episode()
+            except Exception:
+                pass
         raise
     finally:
         if destination.exists():

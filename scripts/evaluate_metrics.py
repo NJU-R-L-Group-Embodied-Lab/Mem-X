@@ -160,15 +160,42 @@ def compute_ordered_composite_sr_spl(
     }
 
 
+def deduplicate_consecutive_positions(
+    positions: Sequence[Sequence[float]],
+    *,
+    eps: float = 1e-6,
+) -> list[list[float]]:
+    """Collapse consecutive identical positions from in-place discrete turns (VLN-CE NDTW)."""
+    deduped: list[list[float]] = []
+    for pos in positions:
+        pt = [float(pos[0]), float(pos[1]), float(pos[2])]
+        if not deduped or math.dist(pt, deduped[-1]) > eps:
+            deduped.append(pt)
+    return deduped
+
+
 def compute_ndtw(
     executed_positions: Sequence[Sequence[float]],
     reference_positions: Sequence[Sequence[float]],
     distance_fn: Callable[[Sequence[float], Sequence[float]], float] | None = None,
     *,
     threshold_m: float = SUCCESS_RADIUS_M,
+    deduplicate_turns: bool = True,
 ) -> float | None:
     """Compute nDTW = exp(-DTW / (|reference| * threshold_m))."""
     if not executed_positions or not reference_positions:
+        return None
+    exec_pts = (
+        deduplicate_consecutive_positions(executed_positions)
+        if deduplicate_turns
+        else [list(map(float, p[:3])) for p in executed_positions]
+    )
+    ref_pts = (
+        deduplicate_consecutive_positions(reference_positions)
+        if deduplicate_turns
+        else [list(map(float, p[:3])) for p in reference_positions]
+    )
+    if not exec_pts or not ref_pts:
         return None
     dist = distance_fn or (
         lambda a, b: math.dist(
@@ -176,13 +203,13 @@ def compute_ndtw(
             (float(b[0]), float(b[1]), float(b[2])),
         )
     )
-    n_exec = len(executed_positions)
-    n_ref = len(reference_positions)
+    n_exec = len(exec_pts)
+    n_ref = len(ref_pts)
     dp = [[math.inf] * (n_ref + 1) for _ in range(n_exec + 1)]
     dp[0][0] = 0.0
     for i in range(1, n_exec + 1):
         for j in range(1, n_ref + 1):
-            cost = float(dist(executed_positions[i - 1], reference_positions[j - 1]))
+            cost = float(dist(exec_pts[i - 1], ref_pts[j - 1]))
             if not math.isfinite(cost):
                 return 0.0
             dp[i][j] = cost + min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1])
@@ -451,6 +478,8 @@ def evaluate_level(
     csr_values: list[float] = []
     cspl_values: list[float] = []
     st_ndtw_values: list[float] = []
+    st_ndtw_geodesic_values: list[float] = []
+    st_ndtw_strict_gated_values: list[float] = []
     per_episode: dict[str, dict[str, Any]] = {}
     missing_rollouts: list[str] = []
 
@@ -537,18 +566,22 @@ def evaluate_level(
                                 ep_id, gt_data, external_anchors
                             )
                             hit_a, hit_b = comp["anchor_hit_indices"][:2]
-                            if hit_a is not None and hit_b is not None and prior_refs:
-                                revisit = positions[hit_a : hit_b + 1]
-                                ep_st_ndtw = compute_st_ndtw(
+                            if prior_refs:
+                                both_hit = hit_a is not None and hit_b is not None
+                                revisit = positions[hit_a : hit_b + 1] if both_hit else positions
+                                ep_st_ndtw = compute_st_ndtw(revisit, prior_refs)
+                                ep_st_ndtw_geo = compute_st_ndtw(
                                     revisit,
                                     prior_refs,
                                     distance_fn=lambda a, b: _geodesic_to_targets(pf, a, [b]),
                                 )
                                 if ep_st_ndtw is not None:
                                     st_ndtw_values.append(ep_st_ndtw)
-                            elif prior_refs:
-                                ep_st_ndtw = 0.0
-                                st_ndtw_values.append(0.0)
+                                    st_ndtw_strict_gated_values.append(
+                                        ep_st_ndtw if both_hit else 0.0
+                                    )
+                                if ep_st_ndtw_geo is not None:
+                                    st_ndtw_geodesic_values.append(ep_st_ndtw_geo)
 
                 per_episode[ep_id] = {
                     "missing_rollout": False,
@@ -602,6 +635,8 @@ def evaluate_level(
         "C_SR_pct": _mean_pct(csr_values) if level in (2, 3) else None,
         "C_SPL_pct": _mean_pct(cspl_values) if level in (2, 3) else None,
         "ST_nDTW_pct": _mean_pct(st_ndtw_values) if level == 3 else None,
+        "ST_nDTW_geodesic_pct": _mean_pct(st_ndtw_geodesic_values) if level == 3 else None,
+        "ST_nDTW_strict_gated_pct": _mean_pct(st_ndtw_strict_gated_values) if level == 3 else None,
         "localization": (
             {
                 **loc_summary,

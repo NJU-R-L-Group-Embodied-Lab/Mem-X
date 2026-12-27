@@ -217,6 +217,56 @@ class AblationAndLauncherContractTest(unittest.TestCase):
             self.assertIn("cma_pm_da_aug_tune.yaml", script)
             self.assertGreaterEqual(script.count('--etpnav-root "${ETP_ROOT}"'), 3)
 
+    def test_disable_localization_runs_without_prebuilt_m0_or_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dataset_path = tmp_path / "level3_ep2.json"
+            dataset_path.write_text(
+                json.dumps(
+                    {
+                        "episodes": [
+                            {
+                                "episode_id": "level3_000_ep2",
+                                "scene_id": "hm3d/00800.basis.glb",
+                                "instruction": {"instruction_text": "Walk to the chair."},
+                                "info": {"role": "ep2", "session_id": "level3_000"},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_args = dict(
+                dataset=dataset_path,
+                m0_root=tmp_path / "missing_m0",
+                m1_root=tmp_path / "missing_m1",
+                path_map=[],
+                session_id=[],
+                session_id_file=None,
+                episode_id=[],
+                expected_count=1,
+                num_shards=1,
+                shard_index=0,
+                limit=None,
+            )
+            with self.assertRaises(RuntimeError):
+                l3_ep2.load_tasks(SimpleNamespace(**base_args, disable_localization=False))
+            rows = l3_ep2.load_tasks(SimpleNamespace(**base_args, disable_localization=True))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["session_id"], "level3_000")
+
+            stage_dir = tmp_path / "l2_out" / "sessions" / "level2_00800_000" / "stages" / "M1"
+            record = {"session_id": "level2_00800_000", "episode_id": "level2_00800_000_ep1"}
+            l2_mb.publish_stage(
+                None,
+                tmp_path / "missing_m0_stage",
+                stage_dir,
+                record,
+                locked=False,
+                role="ep1",
+            )
+            self.assertTrue((stage_dir / "rollout.json").is_file())
+
 
 class MetricEvaluatorFormulaTest(unittest.TestCase):
     def test_sr_spl_and_mrr_formulas(self) -> None:
@@ -279,10 +329,23 @@ class MetricEvaluatorFormulaTest(unittest.TestCase):
 
     def test_st_ndtw_and_localization_summary(self) -> None:
         exec_path = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+        exec_with_turns = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ]
         exact_ref = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
         shifted_ref = [[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [2.0, 0.0, 2.0]]
         score = eval_mod.compute_st_ndtw(exec_path, [shifted_ref, exact_ref])
         self.assertAlmostEqual(score, 1.0)
+        # In-place discrete turns must not alter turn-deduplicated nDTW (VLN-CE NDTW contract).
+        self.assertAlmostEqual(
+            eval_mod.compute_st_ndtw(exec_with_turns, [shifted_ref]),
+            eval_mod.compute_st_ndtw(exec_path, [shifted_ref]),
+        )
 
         rollouts = {
             "ep_a": {"localization": {"locked": True, "trans_err_m": 0.10, "yaw_err_deg": -4.0}},

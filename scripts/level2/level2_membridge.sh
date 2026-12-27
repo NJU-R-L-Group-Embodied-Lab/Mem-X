@@ -256,9 +256,11 @@ run_membridge_role() {
   local output="${RUN_ROOT}/${role}"
   local dataset="${LLHN}/datasets/level2/habitat/level2_${role}.json.gz"
   [[ -f "${dataset}" ]] || die "missing ${dataset}"
-  [[ -d "${m0}/sessions" ]] || die "missing M0 ${m0}"
-  [[ "${role}" == "ep1" || -d "${m1}/sessions" ]] || die "missing M1 ${m1}"
-  [[ -d "${ep0_rollout}/sessions" ]] || die "missing EP0 rollout ${ep0_rollout}"
+  if [[ "${DISABLE_LOCALIZATION:-0}" != 1 ]]; then
+    [[ -d "${m0}/sessions" ]] || die "missing M0 ${m0}"
+    [[ "${role}" == "ep1" || -d "${m1}/sessions" ]] || die "missing M1 ${m1}"
+    [[ -d "${ep0_rollout}/sessions" ]] || die "missing EP0 rollout ${ep0_rollout}"
+  fi
   mkdir -p "${output}/logs"
   if [[ "${role}" == "ep1" ]]; then
     ln -sfn "${output}" "${LINK_DIR}/ep1_local_loc_latest"
@@ -276,6 +278,8 @@ run_membridge_role() {
     [[ "${DISABLE_VLM_TOPK:-0}" == 1 ]] && flags+=" --disable-vlm-topk"
     [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]] && flags+=" --disable-localization"
     [[ "${DISABLE_FRONTIER_EXPLORATION:-0}" == 1 ]] && flags+=" --disable-frontier-exploration"
+    [[ -n "${L2_UPDATE_MEMORY:-}" ]] && flags+=" --update-memory ${L2_UPDATE_MEMORY}"
+    [[ -n "${MAX_NEW_EPISODES:-}" && "${MAX_NEW_EPISODES}" -gt 0 ]] && flags+=" --max-new-episodes ${MAX_NEW_EPISODES}"
     if [[ "${MODEL_KEY}" == "cma" ]]; then
       flags+=" --cma-root ${CMA_ROOT} --r2r-train ${CMA_ROOT}/data/datasets/R2R_VLNCE_v1-3_preprocessed/train/train.json.gz"
     elif [[ "${MODEL_KEY}" == "unilavira" ]]; then
@@ -364,17 +368,28 @@ run_membridge_role() {
 
 run_ep1() {
   local m0 ep0_rollout
-  m0="$(resolve_memory M0 "${M0_ROOT:-}" "${LINK_DIR}/ep0_memory_from_poses_local_latest" "${FROZEN_M0}")"
-  ep0_rollout="$(resolve_ep0_rollout "${m0}")"
+  if [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]]; then
+    m0="${M0_ROOT:-${RUN_ROOT}/ep0_m0}"
+    ep0_rollout="${EP0_ROLLOUT_ROOT:-${RUN_ROOT}/ep0_native}"
+  else
+    m0="$(resolve_memory M0 "${M0_ROOT:-}" "${LINK_DIR}/ep0_memory_from_poses_local_latest" "${FROZEN_M0}")"
+    ep0_rollout="$(resolve_ep0_rollout "${m0}")"
+  fi
   log "EP1: ${MODEL_LABEL} localization onto ${m0}"
   run_membridge_role ep1 "${m0}" "${m0}" "${ep0_rollout}"
 }
 
 run_ep2() {
   local m0 m1 ep0_rollout
-  m0="$(resolve_memory M0 "${M0_ROOT:-}" "${LINK_DIR}/ep0_memory_from_poses_local_latest" "${FROZEN_M0}")"
-  m1="$(resolve_memory M1 "${M1_ROOT:-}" "${LINK_DIR}/ep1_local_loc_latest" "${FROZEN_M1}")"
-  ep0_rollout="$(resolve_ep0_rollout "${m0}")"
+  if [[ "${DISABLE_LOCALIZATION:-0}" == 1 ]]; then
+    m0="${M0_ROOT:-${RUN_ROOT}/ep0_m0}"
+    m1="${M1_ROOT:-${RUN_ROOT}/ep1}"
+    ep0_rollout="${EP0_ROLLOUT_ROOT:-${RUN_ROOT}/ep0_native}"
+  else
+    m0="$(resolve_memory M0 "${M0_ROOT:-}" "${LINK_DIR}/ep0_memory_from_poses_local_latest" "${FROZEN_M0}")"
+    m1="$(resolve_memory M1 "${M1_ROOT:-}" "${LINK_DIR}/ep1_local_loc_latest" "${FROZEN_M1}")"
+    ep0_rollout="$(resolve_ep0_rollout "${m0}")"
+  fi
   log "EP2: ${MODEL_LABEL} localization onto ${m1}"
   run_membridge_role ep2 "${m0}" "${m1}" "${ep0_rollout}"
 }
